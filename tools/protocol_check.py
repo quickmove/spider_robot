@@ -138,7 +138,7 @@ def doc_cli_section() -> tuple[str, str]:
 def doc_cli_commands(text: str) -> set[str]:
     """从 §5 逐行取出「这一行声称的命令」。
 
-    只认行首的命令词；`cal` / `leg` 这类子命令组再带上第二个词。
+    只认行首的命令词；`cal` / `leg` / `servo` 这类子命令组再带上第二个词。
     不能直接抽全文所有裸词——`pose stand|sit|rest|spawn` 的 stand/sit、
     `gait crawl|trot` 的 crawl 都会是参数而非命令，会被误判成幽灵命令。
     """
@@ -147,11 +147,12 @@ def doc_cli_commands(text: str) -> set[str]:
         s = _CJK.sub(" ", line.strip())
         if not s:
             continue
+        s = re.sub(r"<[^>]*>", " ", s)   # 去掉 <参数>，避免把 ch/us 当命令
         words = re.findall(r"\b([a-z][a-z0-9_]*)\b", s)
         if not words:
             continue
         cmds.add(words[0])
-        if words[0] in ("cal", "leg") and len(words) > 1:
+        if words[0] in ("cal", "leg", "servo") and len(words) > 1:
             cmds.add(words[1])
     return cmds
 

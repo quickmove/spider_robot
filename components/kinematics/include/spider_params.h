@@ -86,7 +86,10 @@ extern "C" {
 /* ---- 电气 ---- */
 #define SPIDER_PWM_FREQ_HZ            50
 #define SPIDER_PWM_RES_BITS           12
-#define SPIDER_PCA9685_ADDR           0x60
+/* PCA9685 出厂默认 7 位地址 0x40（A0~A5 全悬空）；
+ * 0x70 是芯片的 All-Call 广播地址，不是设备自身地址，不能配成它。
+ */
+#define SPIDER_PCA9685_ADDR           0x40
 #define SPIDER_SERVO_MIN_US           1000
 #define SPIDER_SERVO_MAX_US           2000
 #define SPIDER_SERVO_NEUTRAL_US       1500

@@ -117,10 +117,10 @@
 ## 关键路径
 
 ```
-M0 ──▶ M1 ──▶ M2 ──▶ M3 ──▶ M4
-             ▲                  ▲
-             └──── gait_sim ────┘   (扫参结果锁定 params.yaml)
-             └── blender ──────────┘   (关键帧管线贯通 posture)
+M0 --> M1 --> M2 --> M3 --> M4
+       |                    |
+       +----- gait_sim -----+   (locks params.yaml)
+       +--- blender --------+   (keyframe pipeline -> posture)
 ```
 
 gait_sim 在 M2 之前必须可用：没有它就无法定 α/β/L1/L2，也无法确认步态可行性与滑移预算。

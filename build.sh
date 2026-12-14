@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/usr/bin/env bash
 # ESP-IDF 构建封装：自动加载环境并转发 idf.py 参数
 #
 # 用法:

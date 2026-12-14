@@ -392,11 +392,10 @@ bool gait_update(gait_t *g, float dt_s, gait_leg_cmd_t *out_cmds)
  * Trot 只有 2 足支撑，凸包退化为线段，此时裕度即中心到该直线的距离；
  * 正值表示重心投影落在两点之间（静态裕度天然为 0，靠动态稳定）。
  */
-static float cross2(const float *ax, const float *ay,
-                    const float *bx, const float *by,
-                    const float *cx, const float *cy)
+static float cross2(float ax, float ay, float bx, float by,
+                    float cx, float cy)
 {
-    return (bx[0] - ax[0]) * (cy[1] - ay[1]) - (by[1] - ay[1]) * (cx[0] - ax[0]);
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
 }
 
 /*
@@ -435,8 +434,8 @@ static int hull_of(const float *x, const float *y, int n,
         const float *px = &x[idx[i]];
         const float *py = &y[idx[i]];
         while (ln >= 2
-               && cross2(&lower[ln - 2], &lower_y[ln - 2],
-                         &lower[ln - 1], &lower_y[ln - 1], px, py) <= 0.0f) {
+               && cross2(lower[ln - 2], lower_y[ln - 2],
+                         lower[ln - 1], lower_y[ln - 1], *px, *py) <= 0.0f) {
             ln--;
         }
         lower[ln] = *px;
@@ -450,8 +449,8 @@ static int hull_of(const float *x, const float *y, int n,
         const float *px = &x[idx[i]];
         const float *py = &y[idx[i]];
         while (un >= 2
-               && cross2(&upper[un - 2], &upper_y[un - 2],
-                         &upper[un - 1], &upper_y[un - 1], px, py) <= 0.0f) {
+               && cross2(upper[un - 2], upper_y[un - 2],
+                         upper[un - 1], upper_y[un - 1], *px, *py) <= 0.0f) {
             un--;
         }
         upper[un] = *px;

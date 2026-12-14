@@ -10,36 +10,22 @@
 
 ## 2. 组件划分与依赖
 
+```mermaid
+flowchart TD
+    WS["WebSocket / 串口命令"] --> WC["web_ctrl<br/>协议解析 / 会话管理 / 页嵌"]
+    WC -->|command_t 队列| MO["motion<br/>唯一舵机写入者<br/>1~2ms tick / 斜坡 / 限位"]
+    MO --> PO["posture<br/>关键帧播放器"]
+    MO --> GA["gait<br/>步态引擎"]
+    MO --> PR["滑移原语<br/>nudge / lean"]
+    PO --> KI["kinematics<br/>足端目标 → 髋/膝角"]
+    GA --> KI
+    PR --> KI
+    KI --> SE["servo<br/>角度 → 脉宽 / 标定 / NVS"]
+    SE --> PC["pca9685<br/>I2C 寄存器"]
 ```
-                 ┌──────────────────────────────┐
-   WebSocket ───▶│        web_ctrl               │
-   串口命令  ───▶│  （协议解析 / 会话管理 / 页嵌） │
-                 └──────────────┬───────────────┘
-                                │ command_t（队列）
-                                ▼
-                 ┌──────────────────────────────┐
-                 │            motion             │  唯一舵机写入者
-                 │  任务 1~2ms tick / 斜坡 / 限位  │
-                 └──┬────────┬────────┬─────────┘
-                    │        │        │
-        ┌───────────▼─┐ ┌────▼─────┐ ┌▼──────────┐
-        │   posture   │ │   gait   │ │ 滑移原语   │
-        │ 关键帧播放器 │ │ 步态引擎  │ │ nudge/lean│
-        └───────┬─────┘ └────┬─────┘ └─────┬─────┘
-                └────────────┼──────────────┘
-                             ▼
-                    ┌────────────────┐
-                    │   kinematics   │  足端目标 → 髋/膝角
-                    └────────┬───────┘
-                             ▼
-                    ┌────────────────┐
-                    │     servo      │  角度→脉宽 / 标定 / NVS
-                    └────────┬───────┘
-                             ▼
-                    ┌────────────────┐
-                    │    pca9685     │  I2C 寄存器
-                    └────────────────┘
-```
+
+> 用 mermaid 画拓扑：由渲染器排版，不依赖等宽字体，框线不会因字体回退错位。
+> 纯文本环境可读上面的 `A --> B` 边，语义与原来的框图等价。
 
 依赖严格单向向下。`kinematics` 不引用 `gait`；`gait` 不引用 `motion`。
 
@@ -242,11 +228,11 @@ void motion_estop_clear(void);
 ## 9. Web 架构
 
 ```
-esp_netif → esp_wifi(AP) → esp_http_server
-                                 ├── GET /           → 内嵌单文件控制页（gzip，EMBED_FILES）
-                                 ├── WS   /ws        → 控制协议（见 docs/protocol.md）
-                                 ├── GET  /api/cal   → 读取标定
-                                 └── POST /api/cal   → 保存标定
+esp_netif -> esp_wifi(AP) -> esp_http_server
+                             |-- GET  /         -> 内嵌单文件控制页（gzip，EMBED_FILES）
+                             |-- WS   /ws      -> 控制协议（见 docs/protocol.md）
+                             |-- GET  /api/cal -> 读取标定
+                             `-- POST /api/cal -> 保存标定
 ```
 
 控制页零外部依赖：单 HTML 文件内联 CSS/JS，离线可用。内容通过 `EMBED_FILES` 编入固件分区，不占用文件系统。

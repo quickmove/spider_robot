@@ -49,6 +49,10 @@ EXTRA_SRC="$DIR/components/posture/src/kf_build.c" \
 printf '\n=== protocol_check ===\n'
 python3 "$DIR/tools/protocol_check.py" || status=1
 
+# ASCII 图对齐（禁止歧义宽度字符；中文按 2 格校验框宽）
+printf '\n=== diagram_check ===\n'
+python3 "$DIR/tools/check_diagrams.py" || status=1
+
 # 参数自洽校验（params.yaml -> 头文件）
 printf '\n=== params_check ===\n'
 python3 "$DIR/tools/gen_params.py" --check --out "$TMP/spider_params.h" || status=1

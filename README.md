@@ -43,44 +43,45 @@
 
 ```
 spider_robot/
-├── README.md               本文
-├── build.sh                构建封装（自动加载 IDF 环境）
-├── partitions.csv          4MB 分区表（OTA 双槽 + nvs 20KB）
-├── sdkconfig.defaults      默认配置
-├── docs/                   设计文档（先看 hardware.md 与 architecture.md）
-├── main/                   应用入口与装配
-│   ├── main.c              启动横幅、几何派生量打印、NVS 初始化
-│   └── Kconfig.projbuild   I2C 引脚、PWM 频率、tick、急停脚、PCA9685 OE 脚等
-├── components/
-│   ├── kinematics/         2DOF 逆解（已实现，含主机端测试）
-│   │   ├── include/spider_params.h       ← gen_params.py 生成
-│   │   └── test/test_kinematics.c        ← 15 项断言
-│   ├── pca9685/            PCA9685 I2C 驱动（寄存器级）        [M1 已实现]
-│   │   ├── include/spider_pca9685_math.h   纯算术（分频/脉宽换算）
-│   │   └── test/test_pca9685.c            ← 18 项断言
-│   ├── servo/              舵机层：标定、限位、斜坡、NVS      [M1 已实现]
-│   │   ├── include/spider_servo_logic.h     纯逻辑（无 I2C/NVS 依赖）
-│   │   └── test/test_servo.c                ← 11 项断言
-│   ├── posture/            姿态与关键帧播放器 + 上传解析       [M2/M4]
-    │   │   ├── include/spider_kf_parse.h   上传校验（纯逻辑）
-    │   │   ├── src/kf_build.c            kf_check_meta / kf_set_frame
-    │   │   ├── src/kf_parse.c            cJSON 适配层（需 IDF）
-    │   │   └── test/test_kf_build.c       ← 61 项断言
-    │   ├── gait/               步态引擎（爬行 4 拍 / Trot 2 拍）    [M2]
-    │   ├── motion/             运动任务：命令队列、斜坡、侧移宏      [M2]
-    │   └── web_ctrl/           WiFi AP + httpd + WebSocket + 内嵌控制页 [M3 已实现]
-    │       ├── src/web.c         AP / HTTP / WS / 10Hz 遥测
-    │       ├── src/ws_cmd.c      JSON 命令 -> motion（docs/protocol.md §3）
-    │       └── index.html        控制页（22.8KB → gzip 8.7KB 内嵌）
-    └── tools/
-        ├── gen_params.py       params.yaml -> spider_params.h + 自洽校验
-        ├── check_partition.py  app 分区余量检查（build.sh 自动调用）
-        ├── protocol_check.py   文档 ↔ 实现一致性检查
-        ├── run_tests.sh        主机端单元测试（147 项断言）
-        ├── gait_sim/           步态预览器
-        │   └── params.yaml     参数唯一定义源
-        ├── blender/            【M4 待建】参数化骨架 + bpy 导出 + JSON→C
-        └── kf_convert.py       【M4 待建】Blender JSON 序列 → C 头文件
+|-- README.md               本文
+|-- build.sh                构建封装（自动加载 IDF 环境）
+|-- partitions.csv          4MB 分区表（OTA 双槽 + nvs 20KB）
+|-- sdkconfig.defaults      默认配置
+|-- docs/                   设计文档（先看 hardware.md 与 architecture.md）
+|-- main/                   应用入口与装配
+|   |-- main.c              启动横幅、几何派生量打印、NVS 初始化
+|   `-- Kconfig.projbuild   I2C 引脚、PWM 频率、tick、急停脚、PCA9685 OE 脚等
+|-- components/
+|   |-- kinematics/         2DOF 逆解（已实现，含主机端测试）
+|   |   |-- include/spider_params.h       <- gen_params.py 生成
+|   |   `-- test/test_kinematics.c        <- 15 项断言
+|   |-- pca9685/            PCA9685 I2C 驱动（寄存器级）        [M1 已实现]
+|   |   |-- include/spider_pca9685_math.h   纯算术（分频/脉宽换算）
+|   |   `-- test/test_pca9685.c            <- 18 项断言
+|   |-- servo/              舵机层：标定、限位、斜坡、NVS      [M1 已实现]
+|   |   |-- include/spider_servo_logic.h     纯逻辑（无 I2C/NVS 依赖）
+|   |   `-- test/test_servo.c                <- 11 项断言
+|   |-- posture/            姿态与关键帧播放器 + 上传解析       [M2/M4]
+|   |   |-- include/spider_kf_parse.h   上传校验（纯逻辑）
+|   |   |-- src/kf_build.c            kf_check_meta / kf_set_frame
+|   |   |-- src/kf_parse.c            cJSON 适配层（需 IDF）
+|   |   `-- test/test_kf_build.c       <- 61 项断言
+|   |-- gait/               步态引擎（爬行 4 拍 / Trot 2 拍）    [M2]
+|   |-- motion/             运动任务：命令队列、斜坡、侧移宏      [M2]
+|   `-- web_ctrl/           WiFi AP + httpd + WebSocket + 内嵌控制页 [M3 已实现]
+|       |-- src/web.c         AP / HTTP / WS / 10Hz 遥测
+|       |-- src/ws_cmd.c      JSON 命令 -> motion（docs/protocol.md 第3节）
+|       `-- index.html        控制页（22.8KB -> gzip 8.7KB 内嵌）
+`-- tools/
+    |-- gen_params.py       params.yaml -> spider_params.h + 自洽校验
+    |-- check_partition.py  app 分区余量检查（build.sh 自动调用）
+    |-- protocol_check.py   文档 <-> 实现一致性检查
+    |-- check_diagrams.py   ASCII 图对齐检查（禁止歧义宽度字符）
+    |-- run_tests.sh        主机端单元测试（147 项断言 + 图表检查）
+    |-- gait_sim/           步态预览器
+    |   `-- params.yaml     参数唯一定义源
+    |-- blender/            【M4 待建】参数化骨架 + bpy 导出 + JSON 转 C
+    `-- kf_convert.py       【M4 待建】Blender JSON 序列 -> C 头文件
 ```
 
 ## 里程碑
@@ -94,7 +95,7 @@ spider_robot/
 - **M4** 联调收尾（装配、标定、调参、README 完善）+ Blender 导出管线
 
 > 全部主机端测试 `./tools/run_tests.sh`：**147 项断言**（含 protocol_check 10 项、
-> params_check 21 项、gait_sim 各 17 项）。
+> params_check 21 项、gait_sim 各 17 项），外加 diagram_check 的 ASCII 图对齐检查。
 
 ## 构建
 
@@ -128,10 +129,10 @@ IDF 定位顺序（`build.sh` 的 `find_idf`）：
 ### 参数生成流程
 
 ```
-tools/gait_sim/params.yaml   ← 几何/步态/时序参数唯一数据源（手改这里）
-        │  python3 tools/gen_params.py
-        ▼
-components/kinematics/include/spider_params.h   ← 自动生成，勿手改
+tools/gait_sim/params.yaml   <- 几何/步态/时序参数唯一数据源（手改这里）
+        |  python3 tools/gen_params.py
+        v
+components/kinematics/include/spider_params.h   <- 自动生成，勿手改
 ```
 
 生成器会先跑 19 项自洽校验（巡航高度、软限位、步幅/摆角、速度区间等），**任一失败则不写文件**。`meta.freeze_status` 为 `pending_sweep` 时只给 WARN——表示 gait_sim 扫参尚未完成，不可据此出打印件。
@@ -160,6 +161,7 @@ $ ./tools/run_tests.sh
 === test_kf_build ===      61 项  关键帧上传校验（名字/帧数/8 关节/时间单调/ease）
 === protocol_check ===     10 项  文档 ↔ WS/CLI 实现的协议一致性
 === params_check ===       21 项  params.yaml 几何自洽 + 支撑多边形 + 三足裕度
+=== diagram_check ===      ASCII 图对齐（框线宽度 / 歧义宽度字符）
 === gait_sim crawl/trot === 17×2 项  仿真验收（与固件同源参数）
 ... 共 147 项断言，全部 PASS
 ```

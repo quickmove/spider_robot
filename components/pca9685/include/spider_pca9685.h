@@ -2,7 +2,7 @@
  * PCA9685 16 路 PWM 驱动（寄存器级，ESP-IDF 5.x 新版 I2C master API）
  *
  * 依据 docs/hardware.md §5：
- *   - I2C 400kHz，地址 0x60（可配）
+ *   - I2C 400kHz，地址 0x40（出厂默认，可改 A0~A5）
  *   - PWM 50Hz（20ms 周期），12bit（4096 级）分辨率
  *   - 8 路舵机 + 8 路预留
  *
@@ -24,15 +24,16 @@ extern "C" {
 
 #define PCA9685_CH_COUNT     16
 
-/* 寄存器 */
+/* 寄存器（数据手册 §7.3；LEDn = 0x06 + n*4） */
 #define PCA9685_REG_MODE1        0x00
 #define PCA9685_REG_MODE2        0x01
-#define PCA9685_REG_SUBADR1      0x08
-#define PCA9685_REG_SUBADR2      0x09
-#define PCA9685_REG_SUBADR3      0x0A
-#define PCA9685_REG_ALLCALLADR   0x0B
-#define PCA9685_REG_LED0_LED15   0x10   /* LEDn = 0x10 + n*4 */
-#define PCA9685_REG_CH0          0x40
+#define PCA9685_REG_SUBADR1      0x02
+#define PCA9685_REG_SUBADR2      0x03
+#define PCA9685_REG_SUBADR3      0x04
+#define PCA9685_REG_ALLCALLADR   0x05
+#define PCA9685_REG_LED0_LED15   0x06   /* LEDn_ON_L = 0x06 + n*4 */
+#define PCA9685_REG_ALLLED_ON_L  0xFA   /* 16 路同时写入 */
+#define PCA9685_REG_PRESCALE     0xFE   /* 只能在 SLEEP=1 时写 */
 
 /* MODE1 位 */
 #define PCA9685_MODE1_RESTART    0x80
@@ -48,7 +49,7 @@ extern "C" {
  */
 
 /* LEDnH 位 */
-#define PCA9685_LED_H_FULL_OFF   0x04
+#define PCA9685_LED_H_FULL_OFF   0x10   /* OFF_H bit4：强制该路恒低（INV=0） */
 
 /* MODE2 位 */
 #define PCA9685_MODE2_OCH        0x08
@@ -58,6 +59,7 @@ extern "C" {
 typedef struct {
     i2c_master_bus_handle_t bus;
     i2c_master_dev_handle_t dev;
+    uint32_t scl_speed_hz;   /* 实际速率（400kHz 失败会自动降到 100kHz） */
     uint16_t freq_hz;        /* 当前 PWM 频率（0 = 未设置） */
     uint16_t period_counts;  /* 恒为 4096 */
     int      oe_gpio;        /* OE 引脚 GPIO；< 0 表示未接 OE，输出永久使能 */
@@ -95,7 +97,7 @@ esp_err_t pca9685_probe(const pca9685_t *dev, uint8_t *mode1_out);
 esp_err_t pca9685_set_freq(pca9685_t *dev, uint16_t freq_hz);
 uint16_t pca9685_get_freq(const pca9685_t *dev);
 
-/* 设置通道占空计数（0 = 全关，>0 为 on 段计数） */
+/* 设置通道占空计数：ON 固定为 0，OFF = counts（counts=0 → 恒低） */
 esp_err_t pca9685_set_counts(const pca9685_t *dev, uint8_t ch, uint16_t counts);
 
 /* 设置通道脉宽（µs）。脉宽须落在 (0, 1/freq] 内，越界自动收敛 */

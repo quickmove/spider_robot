@@ -4,8 +4,10 @@
  * 与 Web 控制协议共用同一套命令名（见 docs/protocol.md §5），
  * 只是输出为人类可读文本而非 JSON。
  *
- * 用 fgets/stdin 而非 uart_driver_install：UART0 同时是 IDF 控制台输出，
- * 装了驱动会和 VFS 冲突。
+ * 不用 fgets(stdin)：IDF 的 UART VFS 默认实现（未装 UART 驱动）是
+ * 非阻塞的，缓冲区空时 read() 返回 0，newlib 会把它当成 EOF，
+ * 于是 fgets() 每收到一个字符就返回——敲 "s" 立刻被当成一条命令。
+ * 这里自己按字节收行，顺带做回显与退格。
  */
 
 #include <ctype.h>
@@ -13,6 +15,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
+#include <unistd.h>
 
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -340,6 +343,276 @@ static void cmd_leg_release(void)
     printf("OK 8 路已回中位\n");
 }
 
+/* ---- 舵机轴角度来回扫（标定模式）----
+ *
+ * 用途：确认某一路舵机的响应、方向与行程，例如 ch0 在 30~35° 之间来回。
+ * 角度按 MG996R 常见标度换算：0~180° 对应 1000~2000µs。这是「舵机轴角度」，
+ * 与关节逻辑角（髋相对中立位 / 膝 beta）无关；直写脉宽，也不受
+ * reverse / trim 影响。换算结果仍会经 servo_pulse_raw() 按已标定端点钳制。
+ *
+ * 为什么用后台任务：来回扫需要持续占着通道，CLI 必须继续响应
+ * servo stop / estop / cal exit，不能像 leg sweep 那样忙等 stdin。
+ */
+#define SHAFT_MIN_DEG          0.0f
+#define SHAFT_MAX_DEG          180.0f
+#define SHAFT_MIN_US           1000
+#define SHAFT_MAX_US           2000
+
+/*
+ * 单程定速 + 端点停顿：每次从一端平滑移到另一端，停 hold_ms（默认 3s）再反向。
+ * 单程时长固定，所以跨度越大角速度越快、越小越慢，节奏一致；端点停顿保证
+ * 不会快速来回甩，方便观察每个位置。
+ */
+#define SWEEP_DEFAULT_MOVE_MS   200
+#define SWEEP_MIN_MOVE_MS       20
+#define SWEEP_MAX_MOVE_MS       60000
+#define SWEEP_DEFAULT_HOLD_MS   3000
+#define SWEEP_MAX_HOLD_MS       60000
+#define SWEEP_DEFAULT_STEP_DEG  1.0f
+#define SWEEP_MAX_STEP_DEG      180.0f
+#define SWEEP_PWM_FRAME_MS      20      /* 50Hz PWM：每 20ms 才更新一次脉宽 */
+#define SWEEP_MAX_SHAFT_DPS     400.0f  /* MG996R@6V 约 0.14s/60°，留一点余量 */
+#define SWEEP_TASK_STACK        4096
+#define SWEEP_STOP_SLICE_MS     10      /* 延时切片，保证 servo stop 及时生效 */
+
+typedef struct {
+    uint8_t  ch;
+    uint16_t lo_us;
+    uint16_t hi_us;
+    uint16_t steps;       /* 单程步数，决定单程时长如何分摊 */
+    uint32_t move_ms;     /* 单程移动时长 */
+    uint32_t hold_ms;     /* 到达端点后的停顿 */
+    uint32_t cycles;      /* 0 = 持续扫，直到 servo stop */
+} servo_sweep_t;
+
+static servo_sweep_t     s_sweep;
+static TaskHandle_t      s_sweep_handle;
+static volatile bool     s_sweep_running;
+static volatile bool     s_sweep_stop;
+
+static uint16_t shaft_deg_to_us(float deg)
+{
+    if (deg < SHAFT_MIN_DEG) {
+        deg = SHAFT_MIN_DEG;
+    }
+    if (deg > SHAFT_MAX_DEG) {
+        deg = SHAFT_MAX_DEG;
+    }
+    long us = lroundf(SHAFT_MIN_US +
+                      deg * (SHAFT_MAX_US - SHAFT_MIN_US) / SHAFT_MAX_DEG);
+    return (uint16_t)us;
+}
+
+/* 可中断延时：收到 servo stop / 退出标定后最多一个切片（10ms）就返回 false */
+static bool sweep_delay_abortable(uint32_t ms)
+{
+    while (ms > 0) {
+        if (s_sweep_stop || servo_get_mode() != SERVO_MODE_CALIBRATE) {
+            return false;
+        }
+        uint32_t slice = (ms > SWEEP_STOP_SLICE_MS) ? SWEEP_STOP_SLICE_MS : ms;
+        vTaskDelay(pdMS_TO_TICKS(slice));
+        ms -= slice;
+    }
+    return !(s_sweep_stop || servo_get_mode() != SERVO_MODE_CALIBRATE);
+}
+
+static void servo_sweep_task(void *arg)
+{
+    (void)arg;
+    const servo_sweep_t *c = &s_sweep;
+    const int32_t span = (int32_t)c->hi_us - (int32_t)c->lo_us;
+    uint32_t done = 0;
+
+    while (!s_sweep_stop && servo_get_mode() == SERVO_MODE_CALIBRATE &&
+           (c->cycles == 0 || done < c->cycles)) {
+        bool ok = true;
+
+        /*
+         * 上升：位置按比例算而非逐步累加，避免 µs 舍入让终点差一格。
+         * 每步的延时按累计时间取差，余数自然摊开，单程总时长精确到 1ms。
+         */
+        for (uint16_t i = 1; ok && i <= c->steps; i++) {
+            uint16_t us = (uint16_t)(c->lo_us +
+                          (int32_t)((int64_t)span * i / c->steps));
+            servo_pulse_raw(c->ch, us);
+            s_leg_pulse[c->ch] = us;
+            uint32_t t0 = (uint32_t)((uint64_t)c->move_ms * (i - 1) / c->steps);
+            uint32_t t1 = (uint32_t)((uint64_t)c->move_ms * i / c->steps);
+            ok = sweep_delay_abortable(t1 - t0);
+        }
+        /* 到顶后停一会儿，别立刻往回甩 */
+        if (ok) {
+            ok = sweep_delay_abortable(c->hold_ms);
+        }
+        /* 下降：从 hi 的下一格开始，避免在顶点把同一位置多停一拍 */
+        for (uint16_t i = c->steps; ok && i-- > 0; ) {
+            uint16_t us = (uint16_t)(c->lo_us +
+                          (int32_t)((int64_t)span * i / c->steps));
+            servo_pulse_raw(c->ch, us);
+            s_leg_pulse[c->ch] = us;
+            uint16_t k = (uint16_t)(c->steps - i);   /* 第 1..steps 步 */
+            uint32_t t0 = (uint32_t)((uint64_t)c->move_ms * (k - 1) / c->steps);
+            uint32_t t1 = (uint32_t)((uint64_t)c->move_ms * k / c->steps);
+            ok = sweep_delay_abortable(t1 - t0);
+        }
+        /* 到底后同样停一会儿，再开始下一个来回 */
+        if (ok) {
+            ok = sweep_delay_abortable(c->hold_ms);
+        }
+        if (!ok) {
+            break;
+        }
+        done++;
+    }
+
+    servo_pulse_raw(c->ch, c->lo_us);
+    s_leg_pulse[c->ch] = c->lo_us;
+    s_sweep_running = false;
+    vTaskDelete(NULL);
+}
+
+/* 停止并等待任务退出；返回是否确实停掉了一个正在跑的 sweep */
+static bool servo_sweep_stop(void)
+{
+    if (!s_sweep_running) {
+        return false;
+    }
+    s_sweep_stop = true;
+    /* 任务按 10ms 切片检查停止标志，正常一轮内即可退出 */
+    for (int i = 0; i < 60 && s_sweep_running; i++) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    return !s_sweep_running;
+}
+
+static void cmd_servo_sweep(int ch, float from_deg, float to_deg, int move_ms,
+                            int hold_ms, float step_deg, int cycles)
+{
+    if (servo_get_mode() != SERVO_MODE_CALIBRATE) {
+        printf("ERR servo sweep 需先 cal enter\n");
+        return;
+    }
+    if (ch < 0 || ch >= SERVO_COUNT) {
+        printf("ERR ch%d 越界（0~%d）\n", ch, SERVO_COUNT - 1);
+        return;
+    }
+    if (from_deg < SHAFT_MIN_DEG || from_deg > SHAFT_MAX_DEG ||
+        to_deg < SHAFT_MIN_DEG || to_deg > SHAFT_MAX_DEG) {
+        printf("ERR 角度需在 %.0f~%.0f°（舵机轴标度）\n",
+               SHAFT_MIN_DEG, SHAFT_MAX_DEG);
+        return;
+    }
+    if (move_ms < SWEEP_MIN_MOVE_MS || move_ms > SWEEP_MAX_MOVE_MS) {
+        printf("ERR move_ms 需为 %d~%d（单程移动时长）\n",
+               SWEEP_MIN_MOVE_MS, SWEEP_MAX_MOVE_MS);
+        return;
+    }
+    if (hold_ms < 0 || hold_ms > SWEEP_MAX_HOLD_MS) {
+        printf("ERR hold_ms 需为 0~%d（端点停顿）\n", SWEEP_MAX_HOLD_MS);
+        return;
+    }
+    if (step_deg <= 0.0f || step_deg > SWEEP_MAX_STEP_DEG) {
+        printf("ERR step_deg 需为 0.1~%.0f\n", SWEEP_MAX_STEP_DEG);
+        return;
+    }
+    if (cycles < 0) {
+        printf("ERR cycles 需 >= 0（0 = 持续）\n");
+        return;
+    }
+
+    uint16_t from_us = shaft_deg_to_us(from_deg);
+    uint16_t to_us   = shaft_deg_to_us(to_deg);
+    uint16_t lo_us   = (from_us < to_us) ? from_us : to_us;
+    uint16_t hi_us   = (from_us < to_us) ? to_us : from_us;
+    if (hi_us == lo_us) {
+        printf("ERR 两端角度相差太小（%d~%dµs），请加大跨度或步长\n",
+               lo_us, hi_us);
+        return;
+    }
+    if (!leg_range_ok((uint8_t)ch, lo_us, hi_us)) {
+        return;
+    }
+
+    uint16_t span_us = (uint16_t)(hi_us - lo_us);
+
+    /*
+     * 先按舵机能力校验单程速度：单程角度 = span_us×0.18°，平均角速度
+     * 超过 MG996R 上限时，命令写得再快舵机也跟不上，只会抖动、发热。
+     */
+    float trip_deg = span_us * (SHAFT_MAX_DEG / (SHAFT_MAX_US - SHAFT_MIN_US));
+    float move_dps = trip_deg * 1000.0f / (float)move_ms;
+    if (move_dps > SWEEP_MAX_SHAFT_DPS) {
+        int need_ms = (int)ceilf(trip_deg * 1000.0f / SWEEP_MAX_SHAFT_DPS);
+        printf("ERR 该跨度用 %dms 走完需 %.0f°/s，超过舵机约 %.0f°/s 上限；"
+               "请把 move_ms 增大到 >=%d\n",
+               move_ms, move_dps, SWEEP_MAX_SHAFT_DPS, need_ms);
+        return;
+    }
+
+    /* step_deg 是「最细步长」；单程内塞不下这么多步时，按 PWM 帧数放宽 */
+    uint32_t step_us = (uint32_t)lroundf(step_deg *
+                        (SHAFT_MAX_US - SHAFT_MIN_US) / SHAFT_MAX_DEG);
+    if (step_us < 1) {
+        step_us = 1;
+    }
+    uint32_t steps = (span_us + step_us - 1) / step_us;
+    uint32_t max_steps = (uint32_t)move_ms / SWEEP_PWM_FRAME_MS;
+    if (max_steps < 1) {
+        max_steps = 1;
+    }
+    bool coarsened = false;
+    if (steps > max_steps) {
+        steps = max_steps;
+        coarsened = true;
+    }
+    if (steps < 1) {
+        steps = 1;
+    }
+
+    uint16_t step_eff_us = (uint16_t)((span_us + steps - 1) / steps);
+
+    if (s_sweep_running && !servo_sweep_stop()) {
+        printf("ERR 上一个 sweep 未在超时内停止，请稍后再试\n");
+        return;
+    }
+
+    s_sweep.ch = (uint8_t)ch;
+    s_sweep.lo_us = lo_us;
+    s_sweep.hi_us = hi_us;
+    s_sweep.steps = (uint16_t)steps;
+    s_sweep.move_ms = (uint32_t)move_ms;
+    s_sweep.hold_ms = (uint32_t)hold_ms;
+    s_sweep.cycles = (uint32_t)cycles;
+    s_sweep_stop = false;
+    s_sweep_running = true;
+
+    BaseType_t ok = xTaskCreate(servo_sweep_task, "servo_sweep",
+                                SWEEP_TASK_STACK, NULL, 3, &s_sweep_handle);
+    if (ok != pdPASS) {
+        s_sweep_running = false;
+        printf("ERR 创建 sweep 任务失败\n");
+        return;
+    }
+
+    printf("OK ch%d 在 %.1f~%.1f°（%u~%uµs）来回：移动 %lums，端点停 %lums\n",
+           ch, from_deg, to_deg, lo_us, hi_us,
+           (unsigned long)move_ms, (unsigned long)hold_ms);
+    printf("   %u 步 × 约 %uµs，约 %.0f°/s%s\n",
+           (unsigned)steps, step_eff_us, move_dps,
+           cycles == 0 ? "，持续运行（servo stop 停止）" : "");
+    if (coarsened) {
+        printf("   注：50Hz PWM 每 %dms 才更新一次，单程最多 %u 步；"
+               "步长已由 %.1f° 放宽到约 %.1f°\n",
+               SWEEP_PWM_FRAME_MS, (unsigned)max_steps, step_deg,
+               step_eff_us * SHAFT_MAX_DEG / (SHAFT_MAX_US - SHAFT_MIN_US));
+    }
+    if (cycles > 0) {
+        printf("   共 %d 个来回，每个来回约 %lums\n", cycles,
+               (unsigned long)(2u * ((uint32_t)move_ms + (uint32_t)hold_ms)));
+    }
+}
+
 static void print_help(void)
 {
     printf(
@@ -354,6 +627,13 @@ static void print_help(void)
         "  cal set <ch> <min> <max> <neu> <trim> <rev>\n"
         "  cal save|load|reset 保存/载入/恢复出厂标定\n"
         "  servo <ch> <us>     标定模式下直写脉宽\n"
+        "  servo sweep <ch> <from_deg> <to_deg> [move_ms] [hold_ms] [step_deg] [cycles]\n"
+        "                      舵机轴 0~180°（1000~2000µs）来回扫\n"
+        "                      移到一端后停 hold_ms 再反向\n"
+        "                      move_ms=单程移动时间，默认 200\n"
+        "                      hold_ms=端点停顿，默认 3000（3 秒）\n"
+        "                      cycles=0 持续运行，servo stop 停止\n"
+        "  servo stop          停止 servo sweep\n"
         "\n"
         "  [单腿台架]（仅 SPIDER_BENCH_MODE 固件；先 cal enter）\n"
         "  leg show            8 路标定与当前脉宽\n"
@@ -393,6 +673,15 @@ static void handle(char *line)
     if (n == 0) {
         return;
     }
+
+    /*
+     * 保留一份未改动的原行。
+     *
+     * strtok() 会把分隔符写成 '\0'，此后 sscanf(raw, ...) 只能看到第一个
+     * 单词，导致所有带参数的命令都解析失败。参数一律从 raw 读。
+     */
+    char raw[128];
+    snprintf(raw, sizeof(raw), "%s", line);
 
     char *cmd = strtok(line, " ");
     if (cmd == NULL) {
@@ -454,12 +743,14 @@ static void handle(char *line)
             printf("OK 已进入标定模式（8 路归中）\n");
 #endif
         } else if (!strcmp(sub, "exit")) {
+            servo_sweep_stop();
             motion_cmd_t c = {.type = CMD_CALIBRATE_MODE};
             c.params.i = 0;
             motion_enqueue(&c);
             motion_set_posture(POSTURE_STAND);
             printf("OK 已退出标定模式，目标设为站立姿态\n");
         } else if (!strcmp(sub, "scan")) {
+            servo_sweep_stop();
             cmd_cal_scan();
         } else if (!strcmp(sub, "save")) {
             printf("%s cal_save\n", servo_cal_save() == ESP_OK ? "OK" : "ERR");
@@ -470,7 +761,7 @@ static void handle(char *line)
             printf("OK 已恢复出厂标定（未落盘，需 cal save 才生效）\n");
         } else if (!strcmp(sub, "set")) {
             int ch, mn, mx, neu, trim, rev;
-            if (sscanf(line, "%*s %*s %d %d %d %d %d %d", &ch, &mn, &mx,
+            if (sscanf(raw, "%*s %*s %d %d %d %d %d %d", &ch, &mn, &mx,
                        &neu, &trim, &rev) == 6) {
                 servo_cal_t cal = {
                     .min_us = (uint16_t)mn, .max_us = (uint16_t)mx,
@@ -491,21 +782,52 @@ static void handle(char *line)
         }
 
     } else if (!strcmp(cmd, "servo")) {
-        int ch, us;
-        if (servo_get_mode() != SERVO_MODE_CALIBRATE) {
-            printf("ERR 需先 cal enter\n");
-        } else if (sscanf(line, "%*s %d %d", &ch, &us) == 2) {
-            esp_err_t err = servo_pulse_raw((uint8_t)ch, (uint16_t)us);
-            if (err == ESP_OK && ch >= 0 && ch < SERVO_COUNT) {
-                s_leg_pulse[ch] = (uint16_t)us;
+        char *sub = strtok(NULL, " ");
+        if (sub != NULL && !strcmp(sub, "sweep")) {
+            int ch, move = SWEEP_DEFAULT_MOVE_MS;
+            int hold = SWEEP_DEFAULT_HOLD_MS, cycles = 0;
+            float from = 0.0f, to = 0.0f, step = SWEEP_DEFAULT_STEP_DEG;
+            int n = sscanf(raw, "%*s %*s %d %f %f %d %d %f %d",
+                           &ch, &from, &to, &move, &hold, &step, &cycles);
+            if (n < 3) {
+                printf("ERR 用法: servo sweep <ch> <from_deg> <to_deg> "
+                       "[move_ms] [hold_ms] [step_deg] [cycles]\n"
+                       "    角度按舵机轴 0~180°（1000~2000µs）；"
+                       "move_ms 单程默认 %d，hold_ms 端点停顿默认 %d；"
+                       "cycles=0 持续到 servo stop\n",
+                       SWEEP_DEFAULT_MOVE_MS, SWEEP_DEFAULT_HOLD_MS);
+            } else {
+                cmd_servo_sweep(ch, from, to, move, hold, step, cycles);
             }
-            printf("%s ch%d = %dus\n", err == ESP_OK ? "OK" : "ERR", ch, us);
+        } else if (sub != NULL && !strcmp(sub, "stop")) {
+            if (!s_sweep_running) {
+                printf("OK 无 sweep 在跑\n");
+            } else if (servo_sweep_stop()) {
+                printf("OK 已停止 servo sweep\n");
+            } else {
+                printf("ERR servo sweep 停止超时\n");
+            }
         } else {
-            printf("ERR 用法: servo <ch> <us>\n");
+            int ch, us;
+            if (servo_get_mode() != SERVO_MODE_CALIBRATE) {
+                printf("ERR 需先 cal enter\n");
+            } else if (sscanf(raw, "%*s %d %d", &ch, &us) == 2) {
+                servo_sweep_stop();   /* 直写前停掉后台扫动，避免抢通道 */
+                esp_err_t err = servo_pulse_raw((uint8_t)ch, (uint16_t)us);
+                if (err == ESP_OK && ch >= 0 && ch < SERVO_COUNT) {
+                    s_leg_pulse[ch] = (uint16_t)us;
+                }
+                printf("%s ch%d = %dus\n", err == ESP_OK ? "OK" : "ERR", ch, us);
+            } else {
+                printf("ERR 用法: servo <ch> <us> | servo sweep ... | servo stop\n");
+            }
         }
 
     } else if (!strcmp(cmd, "leg")) {
         char *sub = strtok(NULL, " ");
+        if (sub != NULL && strcmp(sub, "show") != 0) {
+            servo_sweep_stop();   /* 单腿命令同样直写脉宽，先让 sweep 让路 */
+        }
         if (sub == NULL || !strcmp(sub, "show")) {
             cmd_leg_show();
         } else if (!strcmp(sub, "sweep")) {
@@ -522,7 +844,7 @@ static void handle(char *line)
             char *a4 = strtok(NULL, " ");
             char *a5 = strtok(NULL, " ");
 
-            if (sscanf(line, "%*s %*s %d %d %d", &ch, &from, &to) != 3) {
+            if (sscanf(raw, "%*s %*s %d %d %d", &ch, &from, &to) != 3) {
                 printf("ERR 用法: leg sweep <ch> <from_us> <to_us> "
                        "[preset|step_us] [dwell_ms]\n"
                        "    preset: fast | normal | slow\n");
@@ -560,7 +882,7 @@ static void handle(char *line)
             }
         } else if (!strcmp(sub, "step")) {
             int ch, dir, step_us = 5;
-            int n = sscanf(line, "%*s %*s %d %d %d", &ch, &dir, &step_us);
+            int n = sscanf(raw, "%*s %*s %d %d %d", &ch, &dir, &step_us);
             if (n == 2) {
                 cmd_leg_step(ch, dir, step_us);
             } else {
@@ -568,7 +890,7 @@ static void handle(char *line)
             }
         } else if (!strcmp(sub, "hold")) {
             int ch, us;
-            if (sscanf(line, "%*s %*s %d %d", &ch, &us) == 2) {
+            if (sscanf(raw, "%*s %*s %d %d", &ch, &us) == 2) {
                 cmd_leg_hold(ch, us);
             } else {
                 printf("ERR 用法: leg hold <ch> <us>\n");
@@ -581,7 +903,7 @@ static void handle(char *line)
 
     } else if (!strcmp(cmd, "pose")) {
         char name[16];
-        if (sscanf(line, "%*s %15s", name) == 1) {
+        if (sscanf(raw, "%*s %15s", name) == 1) {
             posture_id_t pid;
             if (!posture_from_name(name, &pid)) {
                 printf("ERR 未知姿态: %s\n", name);
@@ -596,7 +918,7 @@ static void handle(char *line)
 
     } else if (!strcmp(cmd, "height")) {
         float mm;
-        if (sscanf(line, "%*s %f", &mm) == 1) {
+        if (sscanf(raw, "%*s %f", &mm) == 1) {
             motion_set_height(mm);
             printf("OK 目标高度 %.0fmm（范围 %.0f~%.0f）\n", mm,
                    SPIDER_HEIGHT_MIN_MM, SPIDER_HEIGHT_MAX_MM);
@@ -606,7 +928,7 @@ static void handle(char *line)
 
     } else if (!strcmp(cmd, "gait")) {
         char g[8];
-        if (sscanf(line, "%*s %7s", g) == 1) {
+        if (sscanf(raw, "%*s %7s", g) == 1) {
             if (!strcmp(g, "crawl") || !strcmp(g, "trot")) {
                 motion_set_gait(!strcmp(g, "trot") ? GAIT_TROT : GAIT_CRAWL);
                 if (!strcmp(g, "trot")) {
@@ -624,7 +946,7 @@ static void handle(char *line)
 
     } else if (!strcmp(cmd, "speed")) {
         float pct;
-        if (sscanf(line, "%*s %f", &pct) == 1) {
+        if (sscanf(raw, "%*s %f", &pct) == 1) {
             motion_set_speed(pct);
             printf("OK speed %.0f%%\n", pct);
         } else {
@@ -633,7 +955,7 @@ static void handle(char *line)
 
     } else if (!strcmp(cmd, "heading")) {
         float deg;
-        if (sscanf(line, "%*s %f", &deg) == 1) {
+        if (sscanf(raw, "%*s %f", &deg) == 1) {
             motion_cmd_t c = {.type = CMD_DRIVE};
             c.params.f[2] = 0.0f;
             motion_enqueue(&c);
@@ -645,7 +967,7 @@ static void handle(char *line)
 
     } else if (!strcmp(cmd, "walk")) {
         float vx, yaw;
-        if (sscanf(line, "%*s %f %f", &vx, &yaw) == 2) {
+        if (sscanf(raw, "%*s %f %f", &vx, &yaw) == 2) {
             motion_drive(vx, 0.0f, yaw);
             printf("OK walk vx=%.2f yaw=%.2f（walk_stop 停止）\n", vx, yaw);
         } else {
@@ -658,7 +980,7 @@ static void handle(char *line)
 
     } else if (!strcmp(cmd, "strafe")) {
         float mm;
-        if (sscanf(line, "%*s %f", &mm) == 1) {
+        if (sscanf(raw, "%*s %f", &mm) == 1) {
             if (fabsf(mm) > SPIDER_STRAFE_MAX_MM) {
                 printf("ERR 超过单次上限 %.0fmm\n", SPIDER_STRAFE_MAX_MM);
             } else {
@@ -672,7 +994,7 @@ static void handle(char *line)
 
     } else if (!strcmp(cmd, "nudge")) {
         float dx, dy;
-        if (sscanf(line, "%*s %f %f", &dx, &dy) == 2) {
+        if (sscanf(raw, "%*s %f %f", &dx, &dy) == 2) {
             if (fabsf(dx) > SPIDER_NUDGE_MAX_MM || fabsf(dy) > SPIDER_NUDGE_MAX_MM) {
                 printf("ERR 超过限幅 %.0fmm\n", SPIDER_NUDGE_MAX_MM);
             } else {
@@ -685,7 +1007,7 @@ static void handle(char *line)
 
     } else if (!strcmp(cmd, "lean")) {
         float r, p;
-        if (sscanf(line, "%*s %f %f", &r, &p) == 2) {
+        if (sscanf(raw, "%*s %f %f", &r, &p) == 2) {
             motion_lean(r, p);
             printf("OK lean roll=%.1f° pitch=%.1f°（限幅 ±%.0f°）\n",
                    r, p, SPIDER_LEAN_MAX_DEG);
@@ -694,6 +1016,7 @@ static void handle(char *line)
         }
 
     } else if (!strcmp(cmd, "estop")) {
+        servo_sweep_stop();   /* 后台扫动也必须在急停时停下 */
         motion_estop();
         printf("OK 急停\n");
 
@@ -709,16 +1032,53 @@ static void cli_task(void *arg)
 {
     (void)arg;
     char line[128];
+    size_t len = 0;
+    int esc = 0;   /* 吞掉方向键等 ESC 序列，避免把 "[A" 写进命令行 */
 
     ESP_LOGI(TAG, "CLI 就绪（help 查看命令）。机器人请架空后执行 cal scan");
 
     while (1) {
-        if (fgets(line, sizeof(line), stdin) != NULL) {
+        uint8_t c;
+        int n = read(STDIN_FILENO, &c, 1);
+        if (n <= 0) {
+            vTaskDelay(pdMS_TO_TICKS(10));   /* 非阻塞 VFS：无数据时返回 0 */
+            continue;
+        }
+
+        /* ESC [ X / ESC O X */
+        if (esc == 0 && c == 0x1B) {
+            esc = 1;
+            continue;
+        }
+        if (esc == 1) {
+            esc = (c == '[' || c == 'O') ? 2 : 0;
+            continue;
+        }
+        if (esc == 2) {
+            esc = 0;
+            continue;
+        }
+
+        if (c == '\r' || c == '\n') {
+            if (len == 0) {
+                continue;
+            }
+            line[len] = '\0';
+            printf("\n");
             handle(line);
             printf("\n");
             fflush(stdout);
-        } else {
-            vTaskDelay(pdMS_TO_TICKS(50));
+            len = 0;
+        } else if (c == 0x7F || c == 0x08) {        /* 退格 / DEL */
+            if (len > 0) {
+                len--;
+                printf("\b \b");
+                fflush(stdout);
+            }
+        } else if (c >= 0x20 && c < 0x7F && len < sizeof(line) - 1) {
+            line[len++] = (char)c;
+            putchar(c);                             /* 回显：monitor 是 raw 模式 */
+            fflush(stdout);
         }
     }
 }

@@ -16,9 +16,9 @@ WebSocket 与串口 CLI 共用同一套命令集与字段定义。协议为 JSON
 ## 2. 命令方向
 
 ```
-页面/终端  ──── cmd ────▶  机器人
-页面/终端  ◀─── ack ────  机器人   （ack 仅对关键命令）
-机器人      ◀─── st ────  页面/终端 （状态回传，10Hz）
+browser/CLI  ---- cmd ---->  robot
+browser/CLI  <--- ack ----  robot   (ack for key commands only)
+robot        <--- st -----  browser/CLI   (telemetry, 10 Hz)
 ```
 
 ### 2.1 控制输入 `cmd`
@@ -200,6 +200,8 @@ cal save                    保存到 NVS
 cal load                    从 NVS 载入
 cal reset                   恢复出厂标定
 servo <ch> <us>             标定模式下直写脉宽
+servo sweep <ch> <from_deg> <to_deg> [move_ms] [hold_ms] [step_deg] [cycles]
+servo stop                  停止 servo sweep
 
 leg show                    8 路标定与当前脉宽
 leg sweep <ch> <from> <to> [fast|normal|slow | step_us [dwell_ms]]
@@ -215,6 +217,11 @@ reboot                      【预留】重启（仅 Web 已实现）
 ```
 
 CLI 输出为人类可读文本（`OK ...` / `ERR ...`），非 JSON，便于串口终端直接看。
+
+`servo sweep` 的角度按舵机轴 0~180°（1000~2000µs）换算，与关节逻辑角无关。
+`move_ms` 是单程移动时间（默认 200），`hold_ms` 是到达端点后的停顿（默认
+3000，即 3 秒），到点停稳后再反向。`cycles=0` 表示持续来回，直到执行
+`servo stop`、`cal exit` 或急停。
 
 ### 5.1 §5 与 §3 的关系
 
